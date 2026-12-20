@@ -6,13 +6,14 @@ from datetime import datetime, timezone
 from django.core.exceptions import ValidationError
 from django.db.models import Max
 from django.utils import timezone as django_timezone
+from symalot import InvalidMinidumpError
 
 from bugsink.app_settings import get_settings
 from bugsink.transaction import immediate_atomic, delay_on_commit
 from snappea.decorators import shared_task
 from phonehome.models import Installation
 from projects.models import Project
-from sentry.minidump import merge_minidump_event
+from sentry.minidump import MINIDUMP_PROCESSING_ERROR, merge_minidump_event
 from issues.models import Issue, IssueStateManager, TurningPoint, TurningPointKind
 from issues.regressions import issue_is_regression
 from issues.utils import get_type_and_value_for_data, get_denormalized_fields_for_data
@@ -38,6 +39,7 @@ from .digestion import (
     validate_event_data,
 )
 from .filestore import get_filename_for_event_id
+from .native import symbolicate_apple_crash
 
 logger = logging.getLogger("bugsink.ingest")
 
@@ -72,10 +74,11 @@ def digest(event_id, event_metadata):
             return
 
         # Quota-shedding must be done before immediate_atomic is entered such that it can be done in parallel, see #494
-        # NOTE `now` is separate from `digested_at` in digest_event. Does that mean clock-differences lead to shedding
-        # too much? No: if this were so, it would only be so by virtue of the quota expiring b/c our processing was
-        # delayed. Also realise: any event literally arriving (at ingest) _now_ would also not make it.
-        # The reverse case also works (checking early cannot let an event bypass the quota: digest_event checks again)
+        # NOTE `now` is separate from `digested_at` in digest_event_atomically. Does that mean clock-differences lead to
+        # shedding too much? No: if this were so, it would only be so by virtue of the quota expiring b/c our
+        # processing was delayed. Also realise: any event literally arriving (at ingest) _now_ would also not make it.
+        # The reverse case also works (checking early cannot let an event bypass the quota: digest_event_atomically
+        # checks again)
         now = django_timezone.now()
         installation = Installation.objects.get()
         if is_quota_still_exceeded(installation, now) or is_quota_still_exceeded(project, now):
@@ -87,16 +90,35 @@ def digest(event_id, event_metadata):
         if minidump_bytes is not None:
             # we merge after validation: validation is about what's provided _externally_, not our own merging.
             # We parse before entering immediate_atomic so this work doesn't hold the database write lock.
-            # TODO error handling
-            used_metadata_ids = merge_minidump_event(event_data, minidump_bytes, project)
-            if used_metadata_ids:
-                delay_on_commit(
-                    record_file_accesses,
-                    sorted(used_metadata_ids),
-                    format_timestamp(datetime.now(timezone.utc)),
-                )
+            try:
+                used_metadata_ids = merge_minidump_event(event_data, minidump_bytes, project)
+            except InvalidMinidumpError as e:
+                if not event_metadata.get("minidump_has_event"):
+                    # not minidump_has_event, i.e. we have no event to save the processing error on.
+                    # We log the error and discard the synthetic event.
+                    logger.warning("Could not process minidump for project %s: %s", project.id, e)
+                    return
 
-        digest_event(event_metadata, event_data)
+                errors = event_data.get("errors")
+                if not isinstance(errors, list):
+                    errors = []
+                errors.append({"type": MINIDUMP_PROCESSING_ERROR})
+                event_data["errors"] = errors
+                used_metadata_ids = set()
+        else:
+            used_metadata_ids = symbolicate_apple_crash(event_data, project)
+
+        if used_metadata_ids:
+            delay_on_commit(
+                record_file_accesses,
+                sorted(used_metadata_ids),
+                format_timestamp(datetime.now(timezone.utc)),
+            )
+
+        # Tag deduction imports user_agents. Load it here so its regexes compile before we take the write lock.
+        import user_agents  # noqa: F401
+
+        digest_event_atomically(event_metadata, event_data)
     except ValidationError as e:
         logger.warning("ValidationError in digest", exc_info=e)
     finally:
@@ -112,7 +134,7 @@ def digest(event_id, event_metadata):
 
 
 @immediate_atomic()
-def digest_event(event_metadata, event_data, digested_at=None):
+def digest_event_atomically(event_metadata, event_data, digested_at=None):
     # ingested_at is passed from the point-of-ingestion; digested_at is determined here. Because this happens inside
     # `immediate_atomic`, we know digestions are serialized, and assuming non-decreasing server clocks, not decrea-
     # sing. (no so for ingestion times: clock-watching happens outside the snappe transaction, and threading in the
@@ -211,7 +233,7 @@ def digest_event(event_metadata, event_data, digested_at=None):
         # "what is a limit anyway, if you can go either over it, or work is done before the limit is reached")
         evicted = evict_for_max_events(project, digested_at, project_stored_event_count)
 
-        # digest_event() is responsible for this update because we have "issue" open (i.e. to "save a query" /
+        # digest_event_atomically() is responsible for updating here as we have "issue" open (i.e. to "save a query" /
         # "avoid updating stale objects")
         update_issue_counts({k: cnt for (k, cnt) in evicted.per_issue.items() if k != issue.id})
     else:

@@ -97,6 +97,9 @@ python manage.py test alerts api events issues
 
 # If you didn't clone the event-samples repository, you can run tests that don't depend on sample data like this:
 python manage.py test --exclude-tag=samples
+
+# Skip tests that require tools installed outside the Python environment
+python manage.py test --exclude-tag=non-python-deps
 ```
 
 ### Commit messages
@@ -140,6 +143,18 @@ would keep the write transaction open longer. Define tasks with `@shared_task`, 
 the task depends on committed DB state use `delay_on_commit(task, ...)` rather than calling `.delay(...)` inside the
 transaction.
 
+### Migrations
+
+The main database has one migration order across all Bugsink apps. App directories
+organize the code; their database histories are not independent. Put new main-database
+migrations in `bsmain` and depend on the previous main migration.
+
+Snappea has its own database and migration chain; the above does not apply to it.
+
+The existing migration operations and data conversions remain in their original files.
+Their dependencies establish the shared order. Do not edit an old callback merely to
+make a new replacement easier to write.
+
 ### Linting and code quality
 
 #### Ruff
@@ -159,7 +174,7 @@ ruff check .
 Bugsink uses tailwind for styling, and [django-tailwind](https://github.com/timonweb/django-tailwind/)
 to "do tailwind stuff from the Django world".
 
-Make sure npm (20+) is installed, then run the following to install tailwind and its dependencies:
+Install Node.js 22.12 or newer and npm, then run the following to install Tailwind and its dependencies:
 
 ```
 python manage.py tailwind install

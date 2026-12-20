@@ -102,7 +102,6 @@ DEFAULTS = {
     # Security:
     "MINIMIZE_INFORMATION_EXPOSURE": False,
     "PHONEHOME": True,
-    "USE_ADMIN": False,
     # Webhook outbound policy:
     # * open            : allow by default unless denied
     # * allowlist_only  : deny by default unless allow-matched
@@ -113,11 +112,12 @@ DEFAULTS = {
 
     # Feature flags:
     "FEATURE_BROTLI": True,
-    "FEATURE_MINIDUMPS": False,  # minidumps are experimental/early-stage and likely a DOS-magnet; disabled by default
 
     # Private/undocumented extension API:
     "EXTRA_URLCONF_MODULES": [],
     "SYSTEM_WARNING_PROVIDERS": [],
+    # Called with (now, usage, (period_name, nr_of_periods, quota_limit))
+    "INSTALLATION_QUOTA_CHECK_HOOK": None,
 }
 
 

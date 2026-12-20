@@ -5,8 +5,9 @@ from functools import partial
 import types
 import threading
 
+from django.conf import settings
 from django.db import transaction as django_db_transaction
-from django.db import DEFAULT_DB_ALIAS
+from django.db import DEFAULT_DB_ALIAS, connections
 
 performance_logger = logging.getLogger("bugsink.performance.db")
 local_storage = threading.local()
@@ -64,20 +65,19 @@ def defer_commit_hooks(using):
     """Run commit callbacks after transaction cleanup and semaphore release."""
     connection = django_db_transaction.get_connection(using)
     original = connection.run_and_clear_commit_hooks
-    requested = False
+    django_requested_commit_hook_run = False
 
     def defer():
-        nonlocal requested
-        requested = True
+        nonlocal django_requested_commit_hook_run
+        django_requested_commit_hook_run = True
 
     connection.run_and_clear_commit_hooks = defer
     try:
         yield
     finally:
         connection.run_and_clear_commit_hooks = original
-
-    if requested:
-        original()
+        if django_requested_commit_hook_run:
+            original()
 
 
 class SuperDurableAtomic(django_db_transaction.Atomic):
@@ -110,6 +110,16 @@ def durable_atomic(using=None, savepoint=True):
     if callable(using):
         return SuperDurableAtomic(DEFAULT_DB_ALIAS, savepoint, durable=True)(using)
     return SuperDurableAtomic(using, savepoint, durable=True)
+
+
+def assert_outside_immediate_atomic():
+    """Catch external communication holding a write lock during tests."""
+    if settings.I_AM_RUNNING != "TEST":
+        return
+
+    for connection in connections.all(initialized_only=True):
+        if any(isinstance(block, ImmediateAtomic) for block in connection.atomic_blocks):
+            raise AssertionError(f"Operation must run outside immediate_atomic (database '{connection.alias}').")
 
 
 def _start_transaction_under_autocommit_patched(self):
@@ -178,7 +188,14 @@ class ImmediateAtomic(SuperDurableAtomic):
             connection._start_transaction_under_autocommit = types.MethodType(
                 _start_transaction_under_autocommit_patched, connection)
 
-        super(ImmediateAtomic, self).__enter__()
+        try:
+            super(ImmediateAtomic, self).__enter__()
+        except BaseException:
+            # Failed entry never calls __exit__, so restore the patched method here.
+            if hasattr(self, "_start_transaction_under_autocommit_original"):
+                connection._start_transaction_under_autocommit = self._start_transaction_under_autocommit_original
+                del self._start_transaction_under_autocommit_original
+            raise
 
         if connection.vendor != 'sqlite':
             # we just do a "select the first row" query on the ContentType table to make sure we have a global write

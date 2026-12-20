@@ -2,6 +2,8 @@ from collections import namedtuple
 import sentry_sdk
 import logging
 
+from ferrigments import RegexBudget
+
 from django.utils import timezone
 from django.shortcuts import render, get_object_or_404, redirect
 from django.http import HttpResponseRedirect, HttpResponseNotAllowed, HttpResponse
@@ -15,6 +17,7 @@ from django.conf import settings
 from django.utils.functional import cached_property
 
 from sentry.at_glitchtip_af9a700a8706.utils.safe import get_path
+from sentry.minidump import MINIDUMP_PROCESSING_ERROR
 from sentry_sdk_extensions import capture_or_log_exception
 
 from bugsink.decorators import project_membership_required, issue_membership_required, atomic_for_request_method
@@ -29,7 +32,7 @@ from events.ua_stuff import get_contexts_enriched_with_ua
 
 from projects.models import Project, ProjectMembership, get_issue_accessible_project_ids
 from tags.search import search_issues, search_events, search_events_optimized
-from theme.templatetags.issues import timestamp_with_millis
+from theme.templatetags.issues import HIGHLIGHT_REGEX_STEPS, timestamp_with_millis
 
 from .models import (
     Issue, IssueQuerysetStateManager, IssueStateManager, TurningPoint, TurningPointKind,
@@ -70,27 +73,7 @@ ISSUE_LIST_SORTS = {
 }
 
 
-class EagerPaginator(Paginator):
-    # Eager meaning non-lazy; this is a paginator that doesn't postpone the query (implicit in object_list) until the
-    # last moment (i.e. when the page is actually rendered). Prompted by the following unhappy combination of facts:
-    # * failure in evaluation in the object_list (in my case interrupt, but since this is DB-related: could be anything)
-    # * usage of sentry_sdk (when dogfooding)
-    # * sentry_sdk's serializer sees a Sequence (Page is a subclass of that) and proceeds accordingly ("fancily")
-    # * evaluating the qs and putting it in a list (caching) is in Page.__getitem__ only
-    # together, this means that sentry_sdk's serializer will again try to evaulate the QS, right after (and because),
-    # this failed, in an attempt to serialize local vars. When that happens: again. Etc.
-    #
-    # I'm blaming Django, btw: if you implement Sequence, don't do database stuff to get elements.
-    #
-    # On the now-removed lazyness: when you generate a page, you're going to display it, so just do that right away.
-
-    def _get_page(self, *args, **kwargs):
-        object_list = args[0]
-        object_list = list(object_list)
-        return Page(object_list, *(args[1:]), **kwargs)
-
-
-class KnownCountPaginator(EagerPaginator):
+class KnownCountPaginator(Paginator):
     """optimization: we know the total count of the queryset, so we can avoid a count() query"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -116,7 +99,7 @@ class UncountablePage(Page):
         return (self.paginator.per_page * (self.number - 1)) + len(self.object_list)
 
 
-class UncountablePaginator(EagerPaginator):
+class UncountablePaginator(Paginator):
     """optimization: counting is too expensive; to be used in a template w/o .count and .last"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -227,7 +210,7 @@ def _get_issue_list_sort(request):
 def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
     sort = _get_issue_list_sort(request)
     issue_list = _filter_issue_list_by_state(
-        Issue.objects.filter(project=project, is_deleted=False),
+        project.issue_set.filter(is_deleted=False),
         state_filter,
     ).order_by(*ISSUE_LIST_SORTS[sort])
 
@@ -308,6 +291,7 @@ def _global_issue_list_pt_2(request, accessible_project_ids, state_filter, unapp
     })
 
 
+@durable_atomic()
 def event_by_id(request, event_pk):
     # a view that allows to link straight to an event by (internal or external) id. This comes with the cost of a bunch
     # more queries and a Http redirect when actually visited, but [a] for internal id, it has the advantage of not
@@ -492,6 +476,7 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
     )
 
     return render(request, "issues/stacktrace.html", {
+        "highlight_budget": RegexBudget(HIGHLIGHT_REGEX_STEPS),
         "tab": "stacktrace",
         "this_view": "event_stacktrace",
         "project": issue.project,
@@ -586,6 +571,11 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
     except Event.DoesNotExist:
         return issue_event_404(request, issue, event_x_qs, "event-details", "event_details")
     parsed_data = event.get_parsed_data()
+
+    errors = parsed_data.get("errors")
+    minidump_processing_failed = isinstance(errors, list) and any(
+        isinstance(error, dict) and error.get("type") == MINIDUMP_PROCESSING_ERROR for error in errors
+    )
 
     key_info = [
         ("title", event.title()),
@@ -682,6 +672,7 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
         "parsed_data": parsed_data,
         "request_repr": _request_repr(parsed_data),
         "key_info": key_info,
+        "minidump_processing_failed": minidump_processing_failed,
         "logentry_info": logentry_info,
         "deployment_info": deployment_info,
         "contexts": contexts,

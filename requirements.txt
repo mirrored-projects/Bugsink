@@ -1,12 +1,11 @@
 gunicorn==27.0.*
 Django==5.2.*
 verbose_csrf_middleware==5.2.*
-sentry-sdk==2.*
-django-tailwind==4.2.*
+sentry-sdk==3.*
+django-tailwind==4.3.1
 jsonschema==4.26.*
 semver==3.2.*
-django-admin-autocomplete-filter==0.7.*
-pygments==2.21.*
+ferrigments==2.21.0.post3
 inotify_simple==2.0.*
 python-dateutil==4.0.*
 brotli-rs==9.1.*
@@ -20,4 +19,4 @@ fastjsonschema==2.22.*
 ecma426>=0.2.0
 djangorestframework==3.18.*
 drf-spectacular[sidecar]
-symalot==1.0.1
+symalot==1.1.0

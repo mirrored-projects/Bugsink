@@ -68,6 +68,7 @@ SNAPPEA = {
     "TASK_ALWAYS_EAGER": False,  # hard-coded, corresponds to Docker setup
     "WORKAHOLIC": True,  # hard-coded, corresponds to Docker setup
 
+    "QUEUE_SIZE": int_or_none(os.getenv("SNAPPEA_QUEUE_SIZE")),
     "NUM_WORKERS": int(os.getenv("SNAPPEA_NUM_WORKERS", 2)),
     "STATS_RETENTION_MINUTES": int(os.getenv("SNAPPEA_STATS_RETENTION_MINUTES", 60 * 24 * 7)),
 
@@ -134,8 +135,6 @@ BUGSINK = {
 
     # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
     "SITE_TITLE": os.getenv("SITE_TITLE", "Bugsink"),
-
-    "USE_ADMIN": os.getenv("USE_ADMIN", "False").lower() in ("true", "1", "yes"),
 
     # Settings for Users, Teams and Projects
     "SINGLE_USER": os.getenv("SINGLE_USER", "False").lower() in ("true", "1", "yes"),
@@ -210,7 +209,6 @@ BUGSINK = {
 
     # Feature flags
     "FEATURE_BROTLI": os.getenv("FEATURE_BROTLI", "true").lower() in ("true", "1", "yes"),
-    "FEATURE_MINIDUMPS": os.getenv("FEATURE_MINIDUMPS", "false").lower() in ("true", "1", "yes"),
 }
 
 
