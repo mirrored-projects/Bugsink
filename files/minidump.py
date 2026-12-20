@@ -1,41 +1,36 @@
 from collections import defaultdict
-from uuid import UUID
-import zipfile
+
 import symalot
 
-from bugsink.streams import MaxDataReader, MaxLengthExceeded
-from .models import get_file_metadata_for_debug_ids
-from .zip import open_zip_entry
+from .native import (
+    _debug_file_batches, _loaded_debug_file_batch, get_native_debug_files, symbolicate_frames_by_debug_id,
+)
 
 
 def build_cfi_map_from_minidump_bytes(minidump_bytes, project, *, used_metadata_ids=None):
     module_ids_by_debug_id = defaultdict(set)
     for module in symalot.minidump_modules(minidump_bytes):
         if module.debug_id:
-            debug_id = UUID(symalot.normalize_debug_id(module.debug_id))
+            debug_id = symalot.normalize_debug_id(module.debug_id)
             module_ids_by_debug_id[debug_id].add(module.debug_id)
 
-    metadata = get_file_metadata_for_debug_ids(project, module_ids_by_debug_id, "dbg", defer_file_data=True)
+    by_type = get_native_debug_files(project, module_ids_by_debug_id)
     frame_info_map = {}
-    for debug_id, module_ids in module_ids_by_debug_id.items():
-        if debug_id not in metadata:
-            continue
-
-        if used_metadata_ids is not None:
-            used_metadata_ids.add(metadata[debug_id].id)
-
-        # Memory-critical: reading a deferred file caches its contents on the model. Pop it here so those contents
-        # can be released when the helper returns, rather than keeping every debug file loaded.
-        _add_cfi_for_modules(frame_info_map, metadata.pop(debug_id).file, module_ids)
+    # Separate debug files can lack the unwind tables retained in the binary.
+    for file_type in ("exe", "lib", "dbg"):
+        metadata = {
+            debug_id: item for debug_id, item in by_type[file_type].items() if debug_id in module_ids_by_debug_id
+        }
+        for batch in _debug_file_batches(metadata):
+            with _loaded_debug_file_batch(batch):
+                for item in batch:
+                    if used_metadata_ids is not None:
+                        used_metadata_ids.add(item.id)
+                    cfi = symalot.generate_cfi(item.file.get_raw_data())
+                    if cfi:
+                        frame_info_map.update(dict.fromkeys(module_ids_by_debug_id.pop(item.debug_id), cfi))
 
     return frame_info_map
-
-
-def _add_cfi_for_modules(frame_info_map, file, module_ids):
-    dif_bytes = file.get_raw_data()
-    cfi = symalot.generate_cfi(dif_bytes)
-    for module_id in module_ids:
-        frame_info_map[module_id] = cfi
 
 
 def extract_dif_kind(dif_bytes):
@@ -45,36 +40,6 @@ def extract_dif_kind(dif_bytes):
         return "src"
 
     return symalot.debug_file_kind(dif_bytes)
-
-
-def read_source_lines(zf, filename):
-    # sourcebundle entries use relative paths like "src/main.c" or so says ChatGPT
-    candidates = [n for n in zf.namelist() if n.endswith(filename)]
-
-    if not candidates:
-        return []
-
-    with open_zip_entry(zf, candidates[0]) as f:
-        try:
-            source = MaxDataReader("MAX_SOURCE_CONTEXT_FILE_SIZE", f).read()
-        except MaxLengthExceeded:
-            # Omit context rather than fail on oversized sources. The default value of the setting
-            # "should be enough" for typical source files so it's "not expected to happen" but if it does
-            # we want to do it gracefully.
-            return []
-    return source.decode("utf-8").splitlines()
-
-
-def extract_source_context(lines, center_line, context=5):
-    # Clamp line range to valid indices
-    start = max(center_line - context - 1, 0)
-    end = min(center_line + context, len(lines))
-
-    pre_context = lines[start:center_line - 1]
-    context_line = lines[center_line - 1] if 0 <= center_line - 1 < len(lines) else None
-    post_context = lines[center_line:end]
-
-    return pre_context, context_line, post_context
 
 
 def _find_module_for_address(modules, abs_addr: int):
@@ -99,7 +64,7 @@ def event_threads_for_process_state(process_state, project, *, used_metadata_ids
 
             if module and module.debug_id:
                 if module.debug_id not in debug_ids:
-                    debug_ids[module.debug_id] = UUID(symalot.normalize_debug_id(module.debug_id))
+                    debug_ids[module.debug_id] = symalot.normalize_debug_id(module.debug_id)
                 debug_id = debug_ids[module.debug_id]
                 frames_by_debug_id[debug_id].append((frame, symbolic_frame.instruction - module.addr))
 
@@ -111,61 +76,6 @@ def event_threads_for_process_state(process_state, project, *, used_metadata_ids
             "stacktrace": {"frames": frames},
         })
 
-    metadata = get_file_metadata_for_debug_ids(project, frames_by_debug_id, "dbg", defer_file_data=True)
-    source_frames_by_debug_id = {}
-    for debug_id, frames in frames_by_debug_id.items():
-        if debug_id not in metadata:
-            continue
-
-        if used_metadata_ids is not None:
-            used_metadata_ids.add(metadata[debug_id].id)
-
-        # Memory-critical: reading a deferred file caches its contents on the model. Pop it here so those contents
-        # can be released when the helper returns, rather than keeping every debug file loaded.
-        frames_by_filename = _symbolicate_frames(metadata.pop(debug_id).file, frames)
-        if frames_by_filename:
-            source_frames_by_debug_id[debug_id] = frames_by_filename
-
-    metadata = get_file_metadata_for_debug_ids(project, source_frames_by_debug_id, "src", defer_file_data=True)
-    for debug_id, frames_by_filename in source_frames_by_debug_id.items():
-        if debug_id not in metadata:
-            continue
-
-        if used_metadata_ids is not None:
-            used_metadata_ids.add(metadata[debug_id].id)
-
-        # Drop this model too, so the full source bundle isn't retained after the helper returns.
-        _add_source_context(metadata.pop(debug_id).file, frames_by_filename)
+    symbolicate_frames_by_debug_id(frames_by_debug_id, project, used_metadata_ids=used_metadata_ids)
 
     return threads
-
-
-def _symbolicate_frames(file, frames):
-    dif_bytes = file.get_raw_data()
-    frames_by_filename = defaultdict(list)
-    locations = symalot.lookup_addresses(dif_bytes, [rel for _, rel in frames])
-    for (frame, _), infos in zip(frames, locations, strict=True):
-        if infos:
-            # tentative understanding: lookup may give multiple results (e.g. inlined code). we just pick
-            # the first arbitrarily which is "good enough for a PoC until proven otherwise"
-            line_info = infos[0]
-
-            frame["function"] = line_info.function_name
-            if line_info.filename:
-                frame["filename"] = line_info.filename
-            frame["lineno"] = line_info.line
-
-            if line_info.filename and line_info.line:
-                frames_by_filename[line_info.filename].append(frame)
-
-    return frames_by_filename
-
-
-def _add_source_context(file, frames_by_filename):
-    with file.open_for_read() as f:
-        with zipfile.ZipFile(f) as zf:
-            for filename, frames in frames_by_filename.items():
-                lines = read_source_lines(zf, filename)
-                for frame in frames:
-                    frame["pre_context"], frame["context_line"], frame["post_context"] = extract_source_context(
-                        lines, frame["lineno"])

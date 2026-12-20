@@ -27,6 +27,7 @@ from bugsink.utils import set_path
 from compat.timestamp import format_timestamp
 from bsmain.utils import b108_makedirs
 from phonehome.models import Installation
+from snappea.models import queue_is_full
 
 from sentry_sdk_extensions import capture_or_log_exception
 
@@ -39,9 +40,9 @@ from .models import StoreEnvelope, DontStoreEnvelope, Envelope
 
 HTTP_429_TOO_MANY_REQUESTS = 429
 HTTP_400_BAD_REQUEST = 400
-HTTP_404_NOT_FOUND = 404
 HTTP_413_CONTENT_TOO_LARGE = 413
 HTTP_501_NOT_IMPLEMENTED = 501
+MINIDUMP_SIGNATURES = (b"MDMP", b"PMDM")
 
 logger = logging.getLogger("bugsink.ingest")
 performance_logger = logging.getLogger("bugsink.performance.ingest")
@@ -235,7 +236,7 @@ class IngestEventAPIView(BaseIngestAPIView):
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         project = self.get_project_for_request(project_pk, request)
-        if is_quota_still_exceeded(project, ingested_at):
+        if is_quota_still_exceeded(project, ingested_at) or queue_is_full():
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         event_data_bytes = MaxDataReader(
@@ -315,18 +316,18 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
         envelope_headers = parser.get_envelope_headers()
 
         # Getting the installation & project is the only DB-touching (a read) we do before we start reading/writing in
-        # digest_event in TASK_ALWAYS_EAGER mode. Notes on transactions:
+        # digest_event_atomically in TASK_ALWAYS_EAGER mode. Notes on transactions:
         #
         # * we could add `durable_atomic` here for explicitness / if we ever do more than one read (for consistent
         #   snapshots. As it stands, not needed. (I believe this is implicit due to Django or even sqlite itself)
         # * In TASK_ALWAYS_EAGER mode we don't suffer from locks b/c sqlite upgrades read to write; I've tested this by
         #   adding sleep statements between the read/writes. I believe this is b/c of our immediate_atomic on
-        #   digest_event. When removing that, and wrapping all of the present method in `durable_atomic`, read-write
-        #   upgrades indeed fail.
-        # * digest_event gets its own `project`, so there's no cross-transaction "pollution".
+        #   digest_event_atomically. When removing that, and wrapping all of the present method in `durable_atomic`,
+        #   read-write upgrades indeed fail.
+        # * digest_event_atomically gets its own `project`, so there's no cross-transaction "pollution".
         # * Road not taken: pulling `immediate_atomic` up to the present level in TASK_ALWAYS_EAGER mode. This allows
         #   for passing of project between the 2 methods, but the added complexity (conditional transactions both here
-        #   and in digest_event) is not worth it for a mode that is non-production anyway.
+        #   and in digest_event_atomically) is not worth it for a mode that is non-production anyway.
         installation = Installation.objects.get()
         if is_quota_still_exceeded(installation, ingested_at):
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
@@ -338,7 +339,7 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
         else:
             project = self.get_project_for_request(project_pk, request)
 
-        if is_quota_still_exceeded(project, ingested_at):
+        if is_quota_still_exceeded(project, ingested_at) or queue_is_full():
             # Sentry has x-sentry-rate-limits, but for now 429 is just fine. Client-side this is implemented as a 60s
             # backoff.
             #
@@ -359,12 +360,7 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
         def factory(item_headers):
             type_ = item_headers.get("type")
 
-            if ((type_ not in ["event", "attachment"]) or
-                    (item_headers.get("type") == "attachment" and
-                     item_headers.get("attachment_type") != "event.minidump") or
-                    (item_headers.get("type") == "attachment" and
-                     item_headers.get("attachment_type") == "event.minidump" and
-                     not get_settings().FEATURE_MINIDUMPS)):
+            if type_ != "event" and (type_ != "attachment" or item_headers.get("attachment_type") != "event.minidump"):
 
                 # non-event/minidumps can be discarded; (the somewhat arbitrary size limit is no problem because we have
                 # the envelope limit to protect us, and we incur almost no cost (NullWriter))
@@ -400,11 +396,16 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
                 logger.info("skipping non-supported attachment type: %s", item_headers.get("attachment_type"))
                 continue
 
+            if type_ == "attachment":
+                with open(get_filename_for_event_id(ingestion_id, filetype="minidump"), "rb") as f:
+                    if f.read(4) not in MINIDUMP_SIGNATURES:
+                        raise ParseError("Invalid minidump signature")
+
             performance_logger.info("ingested %s with %s bytes", type_, output_stream.bytes_written)
             items_by_type[type_].append(output_stream)
 
         event_count = len(items_by_type.get("event", []))
-        minidump_count = len(items_by_type.get("attachment", [])) if get_settings().FEATURE_MINIDUMPS else 0
+        minidump_count = len(items_by_type.get("attachment", []))
 
         if event_count + minidump_count == 0:
             logger.info("no event or minidump found in envelope, ignoring this envelope.")
@@ -426,6 +427,7 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
         if event_count == 1:
             if minidump_count == 1:
                 event_metadata["has_minidump"] = True
+                event_metadata["minidump_has_event"] = True
             digest.delay(envelope_headers["event_id"], event_metadata)
 
         else:
@@ -434,8 +436,6 @@ class IngestEnvelopeAPIView(BaseIngestAPIView):
             with open(get_filename_for_event_id(ingestion_id, filetype="minidump"), 'rb') as f:
                 minidump_bytes = f.read()
 
-            # TODO: error handling
-            # NOTE "The file should start with the MDMP magic bytes." is not checked yet.
             self.process_minidump(ingested_at, ingestion_id, minidump_bytes, project, request)
 
         return JsonResponse({"id": envelope_headers["event_id"]})
@@ -492,7 +492,7 @@ class IngestSecurityAPIView(BaseIngestAPIView):
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         project = self.get_project_for_request(project_pk, request)
-        if is_quota_still_exceeded(project, ingested_at):
+        if is_quota_still_exceeded(project, ingested_at) or queue_is_full():
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         # CSP reports are small by spec; the cap is a defense against abuse, not a real-world ceiling. Oversized bodies
@@ -585,9 +585,6 @@ class MinidumpAPIView(BaseIngestAPIView):
     # I'm not 100% sure whether "philosophically" the minidump endpoint is also "ingesting"; we'll see.
 
     def post(self, request, project_pk=None):
-        if not get_settings().FEATURE_MINIDUMPS:
-            return JsonResponse({"detail": "minidumps not enabled"}, status=HTTP_404_NOT_FOUND)
-
         # not reusing the CORS stuff here; minidump-from-browser doesn't make sense.
 
         # NOTE for multipart requests this is actually interpreted as the total size of the request body, which
@@ -602,7 +599,7 @@ class MinidumpAPIView(BaseIngestAPIView):
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         project = self.get_project_for_request(project_pk, request)
-        if is_quota_still_exceeded(project, ingested_at):
+        if is_quota_still_exceeded(project, ingested_at) or queue_is_full():
             return HttpResponse(status=HTTP_429_TOO_MANY_REQUESTS)
 
         try:
@@ -610,6 +607,9 @@ class MinidumpAPIView(BaseIngestAPIView):
                 return JsonResponse({"detail": "upload_file_minidump not found"}, status=HTTP_400_BAD_REQUEST)
 
             minidump_bytes = request.FILES["upload_file_minidump"].read()
+            if minidump_bytes[:4] not in MINIDUMP_SIGNATURES:
+                return JsonResponse({"detail": "Invalid minidump signature"}, status=HTTP_400_BAD_REQUEST)
+
             event_id = self.process_minidump(ingested_at, uuid.uuid4().hex, minidump_bytes, project, request)
 
             return JsonResponse({"id": event_id})

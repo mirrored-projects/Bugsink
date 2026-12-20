@@ -32,7 +32,7 @@ class DifAssembly(models.Model):
     # Upload status belongs here, not in Snappea: a task disappears from the queue before it starts running.
     project = models.ForeignKey("projects.Project", on_delete=models.DO_NOTHING)
     checksum = models.CharField(max_length=40)
-    debug_id = models.UUIDField(null=True, blank=True)
+    debug_id = models.CharField(max_length=64, null=True, blank=True)
     state = models.CharField(max_length=16, default=ChunkFileState.ASSEMBLING)
     detail = models.CharField(max_length=255, blank=True, default="")
     error_at = models.DateTimeField(null=True, blank=True, editable=False)
@@ -206,6 +206,8 @@ def cleanup_objects_on_storage(todos):
 def _cleanup_objects_on_storage(todos):
     for object_kind, key, storage_backend in todos:
         try:
+            # Reuploading the same checksum after deletion commits but before this callback loses the new contents.
+            # We accept this narrow race, e.g. reuploading just as vacuum expires a file after 90 days without access.
             get_storage(object_kind, storage_backend).delete(key)
         except Exception as e:
             logger.error("Error during cleanup of %s on %s: %s", key, storage_backend, e)
@@ -222,7 +224,7 @@ class FileMetadata(models.Model):
 
     # debug_id & file_type nullability: such data exists in manifest.json; we are future-proof for it although we
     # currently don't store it as such.
-    debug_id = models.UUIDField(max_length=40, null=True, blank=True)
+    debug_id = models.CharField(max_length=64, null=True, blank=True)
     file_type = models.CharField(max_length=255, null=True, blank=True)
     data = models.TextField()  # we just dump the rest in here; let's see how much we really need.
     created_at = models.DateTimeField(auto_now_add=True, editable=False, db_index=True)
@@ -240,21 +242,22 @@ class FileMetadata(models.Model):
         ]
 
 
-def get_file_metadata_for_debug_ids(project, debug_ids, file_type, *, defer_file_data=False):
-    """Return {debug_id: FileMetadata} for debug files visible to project."""
+def get_file_metadata_for_types(project, debug_ids, file_types, *, defer_file_data=False):
     debug_ids = set(debug_ids)
     if not debug_ids:
-        return {}
+        return []
 
     queryset = FileMetadata.objects.select_related("file")
     if defer_file_data:
         queryset = queryset.defer("file__data")
 
+    return queryset.filter(project=project, debug_id__in=debug_ids, file_type__in=file_types)
+
+
+def get_file_metadata_for_debug_ids(project, debug_ids, file_type, *, defer_file_data=False):
+    """Return {debug_id: FileMetadata} for debug files visible to project."""
     return {
         metadata.debug_id: metadata
-        for metadata in queryset.filter(
-            project=project,
-            debug_id__in=debug_ids,
-            file_type=file_type,
-        )
+        for metadata in get_file_metadata_for_types(
+            project, debug_ids, (file_type,), defer_file_data=defer_file_data)
     }

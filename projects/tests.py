@@ -396,6 +396,36 @@ class ProjectDeletionTestCase(TransactionTestCase):
 
 class ProjectFormTestCase(TransactionTestCase):
 
+    def test_first_single_team_project_form_creates_the_team(self):
+        user = User.objects.create_superuser(username="admin@example.com")
+        self.client.force_login(user)
+
+        get_settings()
+        with override_bugsink_settings(SINGLE_TEAM=True):
+            response = self.client.get(reverse("project_new"))
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("Single Team", Team.objects.get().name)
+        self.assertContains(response, "Single Team")
+
+    def test_repository_url_can_be_saved_and_cleared(self):
+        project = Project.objects.create(name="Core")
+        for repository_url in ["https://github.com/example/core.git", "git@github.com:example/core.git", ""]:
+            form = ProjectForm(
+                data={
+                    "name": project.name,
+                    "repository_url": repository_url,
+                    "visibility": project.visibility,
+                    "retention_max_event_count": project.retention_max_event_count,
+                    "grouping_mechanism": project.grouping_mechanism,
+                },
+                instance=project,
+            )
+            self.assertTrue(form.is_valid(), form.errors)
+            form.save()
+            project.refresh_from_db()
+            self.assertEqual(project.repository_url, repository_url)
+
     def test_slug_is_read_only_on_edit(self):
         # Slug is exposed on the edit form for visibility but must not be editable: it's part of the issue's short
         # identifier, so changing it would break external references.
@@ -645,6 +675,21 @@ class ProjectScopedActionTestCase(TransactionTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(MessagingServiceConfig.objects.filter(id=other_service.id).exists())
+
+    @patch("alerts.service_backends.webhook_security._resolve_ip_addresses", return_value={"162.159.135.232"})
+    @patch("alerts.service_backends.base.post_pinned")
+    def test_alert_service_sends_test_message(self, mock_post, mock_resolve):
+        service = MessagingServiceConfig.objects.create(
+            project=self.project, kind="discord", display_name="Alerts",
+            config=json.dumps({"webhook_url": "https://discord.com/api/webhooks/test"}),
+        )
+
+        response = self.client.post(reverse("project_alerts_setup", args=[self.project.id]), {
+            "action": f"test:{service.id}",
+        })
+
+        self.assertContains(response, "Test message sent")
+        mock_post.assert_called_once()
 
     @patch("alerts.service_backends.webhook_security._resolve_ip_addresses", return_value={"162.159.135.232"})
     def test_add_and_edit_alert_service(self, mock_resolve):

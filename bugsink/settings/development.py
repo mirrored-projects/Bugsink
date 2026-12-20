@@ -51,8 +51,7 @@ elif os.getenv("DB", "sqlite") == "sqlite":
 else:
     raise ValueError("Unknown DB", os.getenv("DB"))
 
-# {  postponed, for starters we'll do something like SNAPPEA_ALWAYS_EAGER
-# DATABASES["snappea"]["TEST"]["NAME"] = BASE_DIR / 'test.snappea.sqlite3'
+DATABASES["snappea"]["TEST"]["NAME"] = BASE_DIR / 'test.snappea.sqlite3'
 
 if I_AM_RUNNING == "TEST":
     # in test runs, we don't want to accidentally use a real database (e.g. if the test suite is run with a different
@@ -97,10 +96,6 @@ BUGSINK = {
     "BASE_URL": "http://bugsink:8000",  # no trailing slash
     "SITE_TITLE": "Bugsink",  # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
 
-    # undocumented feature: this enables the admin interface. I'm not sure where the admin will fit in the final
-    # version, so that's why it's not documented.
-    "USE_ADMIN": True,
-
     # In development, I want to be able to upload broken events, so I can test their downstream rendering/processing.
     # Has the added benefit that the integration tests can run (event_samples repo contains broken events).
     "VALIDATE_ON_DIGEST": "warn",
@@ -124,8 +119,6 @@ BUGSINK = {
 
     "KEEP_ARTIFACT_BUNDLES": True,  # in development: useful to preserve sourcemap uploads
 
-    # in development we want optional features enabled to [1] play with them and [2] have the tests work
-    "FEATURE_MINIDUMPS": True,
     # Avoid polluting phonehome from local development and test runs.
     "PHONEHOME": False,
 }

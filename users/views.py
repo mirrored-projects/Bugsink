@@ -3,7 +3,8 @@ from urllib.parse import urlencode
 
 from django.contrib.auth import login
 from django.contrib.auth import update_session_auth_hash
-from django.contrib.auth.forms import PasswordChangeForm
+from django.contrib.auth.hashers import make_password
+from django.contrib.auth.views import LoginView as BaseLoginView
 from django.shortcuts import render, redirect, reverse
 from django.contrib.auth import get_user_model
 from django.http import Http404
@@ -20,14 +21,24 @@ from bugsink.app_settings import get_settings, CB_ANYBODY
 from bugsink.decorators import atomic_for_request_method
 from bugsink.middleware import get_chosen_language
 from bugsink.utils import is_safe_next_url
+from bugsink.transaction import delay_on_commit, durable_atomic, immediate_atomic
 
 from .forms import (
-    UserCreationForm, ResendConfirmationForm, RequestPasswordResetForm, SetPasswordForm, PreferencesForm, UserEditForm)
+    UserCreationForm, ResendConfirmationForm, RequestPasswordResetForm, SetPasswordForm, PasswordChangeForm,
+    PreferencesForm, UserEditForm)
 from .models import EmailVerification
 from .tasks import send_confirm_email, send_reset_email
 
 
 User = get_user_model()
+
+
+class LoginView(BaseLoginView):
+    # form_valid logs the user in, which writes last_login. Take the write lock here,
+    # after the form has verified the password, to keep password hashing outside it.
+    @immediate_atomic()
+    def form_valid(self, form):
+        return super().form_valid(form)
 
 
 @atomic_for_request_method
@@ -87,32 +98,39 @@ def user_edit(request, user_pk):
 
 
 @sensitive_post_parameters("password1", "password2")
-@atomic_for_request_method
 def signup(request):
     if get_settings().USER_REGISTRATION != CB_ANYBODY:
         raise Http404("User self-registration is not allowed.")
 
+    password_hash = None
     if request.method == 'POST':
-        form = UserCreationForm(request.POST)
+        password = request.POST.get("password1")
+        if password:
+            password_hash = make_password(password)
 
-        if form.is_valid():
-            if get_settings().USER_REGISTRATION_VERIFY_EMAIL:
-                user = form.save(commit=False)
-                user.is_active = False
-                user.save()
+    atomic = immediate_atomic if request.method == 'POST' else durable_atomic
+    with atomic():
+        if request.method == 'POST':
+            form = UserCreationForm(request.POST, password_hash=password_hash)
 
-                verification = EmailVerification.objects.create(user=user, email=user.username)
-                send_confirm_email.delay(user.username, verification.token)
+            if form.is_valid():
+                if get_settings().USER_REGISTRATION_VERIFY_EMAIL:
+                    user = form.save(commit=False)
+                    user.is_active = False
+                    user.save()
 
-                return render(request, "users/confirm_email_sent.html", {"email": user.username})
+                    verification = EmailVerification.objects.create(user=user, email=user.username)
+                    delay_on_commit(send_confirm_email, user.username, verification.token)
 
-            user = form.save()
-            login(request, user)
-            return redirect('home')
-    else:
-        form = UserCreationForm()
+                    return render(request, "users/confirm_email_sent.html", {"email": user.username})
 
-    return render(request, "signup.html", {"form": form})
+                user = form.save()
+                login(request, user)
+                return redirect('home')
+        else:
+            form = UserCreationForm()
+
+        return render(request, "signup.html", {"form": form})
 
 
 @atomic_for_request_method
@@ -161,7 +179,7 @@ def resend_confirmation(request):
                 raise Http404("This account is not awaiting email confirmation.")
 
             verification = EmailVerification.objects.create(user=user, email=user.username)
-            send_confirm_email.delay(user.username, verification.token)
+            delay_on_commit(send_confirm_email, user.username, verification.token)
             return render(request, "users/confirm_email_sent.html", {"email": user.username})
     else:
         form = ResendConfirmationForm(data=request.GET)
@@ -185,7 +203,7 @@ def request_reset_password(request):
             # We reuse email-verification tokens for password resets and initial password setup after invitations.
             # Both use mailbox access to prove account ownership.
             verification = EmailVerification.objects.create(user=user, email=user.username)
-            send_reset_email.delay(user.username, verification.token)
+            delay_on_commit(send_reset_email, user.username, verification.token)
             return render(request, "users/reset_password_email_sent.html", {"email": user.username})
 
     else:
@@ -196,59 +214,65 @@ def request_reset_password(request):
 
 @never_cache
 @sensitive_post_parameters("new_password1", "new_password2")
-@atomic_for_request_method
 def reset_password(request, token=None):
     # alternative name: set_password (because this one also works for initial setting of a password)
 
-    cutoff = timezone.now() - timedelta(seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)
-
-    # no_bandit_expl: "set-password" is a URL marker, not a secret token.
-    verification_token = request.session.get("_password_reset_token") if token == "set-password" else token  # nosec B105
-
-    try:
-        verification = EmailVerification.objects.get(
-            token=verification_token, email=F("user__username"), created_at__gte=cutoff)
-    except EmailVerification.DoesNotExist:
-        # good enough (though a special page might be prettier)
-        raise Http404("Invalid or expired token")
-
-    user = verification.user
-    if user.is_deactivated:
-        raise Http404("This account has been deactivated.")
-
-    next_url = request.POST.get("next", request.GET.get("next", reverse("home")))
-
-    if not is_safe_next_url(next_url, request):
-        next_url = reverse("home")
-
-    # no_bandit_expl: "set-password" is a URL marker, not a secret token.
-    if token != "set-password":  # nosec B105
-        # Keep the bearer token out of the form URL and subsequent Referer headers.
-        request.session["_password_reset_token"] = verification.token
-        # no_bandit_expl: "set-password" is a URL marker, not a secret token.
-        reset_url = reverse("reset_password", kwargs={"token": "set-password"})  # nosec B105
-        return redirect(reset_url + "?" + urlencode({"next": next_url}))
-
+    password_hash = None
     if request.method == 'POST':
-        # clean up expired tokens; doing this on POST requests is just fine, it saves us from having to run a cron
-        # job-like thing
-        EmailVerification.objects.filter(created_at__lt=cutoff).delete()
+        password = request.POST.get("new_password1")
+        if password:
+            password_hash = make_password(password)
 
-        form = SetPasswordForm(user, request.POST)
-        if form.is_valid():
-            user.is_active = True  # also completes initial setup for invited users
-            user.set_password(form.cleaned_data['new_password1'])
-            user.save()
+    atomic = immediate_atomic if request.method == 'POST' else durable_atomic
+    with atomic():
+        cutoff = timezone.now() - timedelta(seconds=get_settings().USER_REGISTRATION_VERIFY_EMAIL_EXPIRY)
 
-            request.session.pop("_password_reset_token", None)
-            login(request, verification.user)
+        # no_bandit_expl: "set-password" is a URL marker, not a secret token.
+        verification_token = request.session.get("_password_reset_token") if token == "set-password" else token  # nosec B105
 
-            return redirect(next_url)
+        try:
+            verification = EmailVerification.objects.get(
+                token=verification_token, email=F("user__username"), created_at__gte=cutoff)
+        except EmailVerification.DoesNotExist:
+            # good enough (though a special page might be prettier)
+            raise Http404("Invalid or expired token")
 
-    else:
-        form = SetPasswordForm(user)
+        user = verification.user
+        if user.is_deactivated:
+            raise Http404("This account has been deactivated.")
 
-    return render(request, "users/reset_password.html", {"form": form, "next": next_url})
+        next_url = request.POST.get("next", request.GET.get("next", reverse("home")))
+
+        if not is_safe_next_url(next_url, request):
+            next_url = reverse("home")
+
+        # no_bandit_expl: "set-password" is a URL marker, not a secret token.
+        if token != "set-password":  # nosec B105
+            # Keep the bearer token out of the form URL and subsequent Referer headers.
+            request.session["_password_reset_token"] = verification.token
+            # no_bandit_expl: "set-password" is a URL marker, not a secret token.
+            reset_url = reverse("reset_password", kwargs={"token": "set-password"})  # nosec B105
+            return redirect(reset_url + "?" + urlencode({"next": next_url}))
+
+        if request.method == 'POST':
+            # clean up expired tokens; doing this on POST requests is just fine, it saves us from having to run a cron
+            # job-like thing
+            EmailVerification.objects.filter(created_at__lt=cutoff).delete()
+
+            form = SetPasswordForm(user, request.POST, password_hash=password_hash)
+            if form.is_valid():
+                user.is_active = True  # also completes initial setup for invited users
+                form.save()
+
+                request.session.pop("_password_reset_token", None)
+                login(request, user)
+
+                return redirect(next_url)
+
+        else:
+            form = SetPasswordForm(user)
+
+        return render(request, "users/reset_password.html", {"form": form, "next": next_url})
 
 
 @atomic_for_request_method
@@ -256,7 +280,8 @@ def reset_password(request, token=None):
 # not security-critical because we simply get a failure on request.user if this wasn't there, but still the right thing.
 @login_required
 def preferences(request):
-    user = request.user
+    # Middleware loaded request.user before this transaction; another writer may have changed the user since.
+    user = User.objects.get(pk=request.user.pk)
     if request.method == 'POST':
         form = PreferencesForm(request.POST, instance=user)
 
@@ -280,7 +305,6 @@ def preferences(request):
 
 
 @sensitive_post_parameters("old_password", "new_password1", "new_password2")
-@atomic_for_request_method
 # in the general case this is done by Middleware but we're under /accounts/, so we need it back.
 # not security-critical because we simply get a failure on request.user if this wasn't there, but still the right thing.
 @login_required
@@ -288,13 +312,17 @@ def change_password(request):
     user = request.user
     if request.method == 'POST':
         form = PasswordChangeForm(user, request.POST)
-
         if form.is_valid():
-            form.save()
-            update_session_auth_hash(request, user)
+            form.save(commit=False)  # hash without saving
+            with immediate_atomic():
+                fresh_user = User.objects.get(pk=user.pk)
+                fresh_user.password = user.password
+                # Preserve set_password's value for Django's password-change hooks and token invalidation.
+                fresh_user._password = user._password
+                fresh_user.save(update_fields=["password"])
+                update_session_auth_hash(request, fresh_user)
             messages.success(request, _("Password updated"))
             return redirect('preferences')
-
     else:
         form = PasswordChangeForm(user)
 
